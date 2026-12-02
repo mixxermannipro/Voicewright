@@ -1,53 +1,66 @@
-"""Read explicit environment overrides and store keys in the system keyring."""
+"""API keys in the system keyring only (KWallet / Secret Service, Windows
+Credential Manager, macOS Keychain). There is deliberately no plain-text
+fallback: if no keyring backend works, cloud providers stay unavailable.
+"""
 from __future__ import annotations
 
 import logging
-import os
-
-from voicewright import APP_ID
 
 log = logging.getLogger(__name__)
 
-try:
-    import keyring
-    from keyring.errors import PasswordDeleteError
-except ImportError:
-    keyring = None
+SERVICE = "voicewright"
 
 
-def _keyring_usable() -> bool:
-    if keyring is None:
-        return False
+def _keyring():
+    try:
+        import keyring  # type: ignore
+        from keyring.backends import fail  # type: ignore
+    except Exception:  # noqa: BLE001
+        return None
     try:
         backend = keyring.get_keyring()
-        return type(backend).__module__.startswith("keyring.backends.") and backend.priority > 0
-    except Exception:
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(backend, fail.Keyring):
+        return None
+    return keyring
+
+
+def available() -> bool:
+    return _keyring() is not None
+
+
+def get_key(provider: str) -> str | None:
+    kr = _keyring()
+    if kr is None:
+        return None
+    try:
+        value = kr.get_password(SERVICE, provider)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Keyring read failed for %s: %s", provider, type(exc).__name__)
+        return None
+    return value or None
+
+
+def set_key(provider: str, key: str) -> bool:
+    kr = _keyring()
+    if kr is None:
+        return False
+    try:
+        if key:
+            kr.set_password(SERVICE, provider, key.strip())
+        else:
+            try:
+                kr.delete_password(SERVICE, provider)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Keyring write failed for %s: %s", provider, type(exc).__name__)
         return False
 
 
-def get_api_key(provider: str) -> str:
-    env = os.environ.get(f"VOICEWRIGHT_{provider.upper()}_API_KEY")
-    if env:
-        return env
-    if _keyring_usable():
-        try:
-            return keyring.get_password(APP_ID, provider) or ""
-        except Exception:
-            log.warning("System keyring read failed")
-    return ""
-
-
-def set_api_key(provider: str, key: str) -> str:
-    if not _keyring_usable():
-        return "unavailable"
-    try:
-        if key.strip():
-            keyring.set_password(APP_ID, provider, key.strip())
-        elif keyring.get_password(APP_ID, provider) is not None:
-            keyring.delete_password(APP_ID, provider)
-        return "keychain"
-    except PasswordDeleteError:
-        log.warning("System keyring delete failed")
-    except Exception:
-        log.warning("System keyring write failed")
-    return "unavailable"
+def mask(key: str | None) -> str:
+    if not key:
+        return ""
+    return key[:3] + "…" + key[-2:] if len(key) > 8 else "…"

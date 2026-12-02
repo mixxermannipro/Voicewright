@@ -4,16 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voicewright"
-version = "2.0.0"
-description = "Local-first voice dictation: offline Parakeet/Whisper transcription, local LLM or rule-based cleanup, inserted at your cursor."
+version = "3.0.0a1"
+description = "Local-first voice dictation with a global shortcut: Parakeet/Whisper recognition, guarded AI cleanup, text inserted at your cursor. KDE Plasma first, also Windows and macOS."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11,<3.15"
 dependencies = [
   "PySide6-Essentials==6.11.2",
-  "faster-whisper>=1.1.0",
-  "av>=16,<19",  # PyAV 19 removed metadata_errors, which faster-whisper uses
   "sherpa-onnx>=2.0.0,<3.0",
+  "faster-whisper>=1.1.0",
+  "av>=16,<19",            # PyAV 19 removed metadata_errors, which faster-whisper uses
   "sounddevice>=0.4.6",
   "numpy>=1.24,<2.5",
   "pynput>=1.8.1",
@@ -22,11 +22,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Kept for users who intentionally install a minimal core; sherpa-onnx is
-# part of the default dependencies since 2.0.0 so Parakeet works out of the box.
-asr = ["sherpa-onnx>=2.0.0,<3.0"]
-x11 = ["python-xlib>=0.33"]
-dev = ["pyinstaller>=6.6", "pytest>=8", "pillow>=10"]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10", "pip-audit>=2.7", "pyinstaller>=6.6"]
 
 [project.gui-scripts]
 voicewright = "voicewright.main:main"
@@ -39,3 +35,24 @@ voicewright = ["assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["voicewright"]
+omit = ["*/ui/*", "*/app.py", "*/main.py"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "N"]
+ignore = ["E501", "B008", "N806", "N812", "N818"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["N802", "B017"]
+"src/voicewright/inject/keyboard.py" = ["N801"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true

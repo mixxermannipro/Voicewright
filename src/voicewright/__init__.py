@@ -1,5 +1,2 @@
-"""Voicewright – local-first voice dictation with optional AI cleanup."""
-
-__version__ = "2.0.0"
-APP_NAME = "Voicewright"
-APP_ID = "voicewright"
+"""Voicewright: local-first voice dictation for Linux (KDE Plasma first), Windows and macOS."""
+__version__ = "3.0.0a1"
