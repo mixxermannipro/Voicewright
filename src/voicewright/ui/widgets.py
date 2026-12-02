@@ -1,390 +1,216 @@
-"""Reusable glass widgets.
-
-Everything is drawn from the active palette, so light and dark mode stay in
-sync. Animations are short (150–240 ms) and can be switched off globally with
-the ``reduce_motion`` setting.
-"""
+"""Reusable widgets: model dropdown with recommendations, shortcut recorder,
+download button with progress."""
 from __future__ import annotations
 
-import math
-from typing import Iterable, Optional
+import threading
+from collections.abc import Callable
 
-from PySide6.QtCore import (
-    Property, QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, Signal,
-)
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QKeyEvent, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QWidget,
 )
 
-from voicewright.ui import theme
-
-_motion = True
-
-
-def set_motion(enabled: bool) -> None:
-    global _motion
-    _motion = enabled
+from voicewright import models as M
+from voicewright.hotkey import keys
 
 
-def motion() -> bool:
-    return _motion
+class ModelCombo(QComboBox):
+    """Grouped by hardware tier, recommendation marked, unrunnable greyed out."""
 
-
-def _duration(ms: int) -> int:
-    return ms if _motion else 0
-
-
-# ---------------------------------------------------------------------------
-# Text helpers
-# ---------------------------------------------------------------------------
-def title(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("PageTitle")
-    return lbl
-
-
-def subtitle(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("PageSub")
-    lbl.setWordWrap(True)
-    return lbl
-
-
-def section(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("SectionTitle")
-    return lbl
-
-
-def muted(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("Muted")
-    lbl.setWordWrap(True)
-    lbl.setOpenExternalLinks(True)
-    lbl.setTextInteractionFlags(Qt.TextBrowserInteraction)
-    return lbl
-
-
-def faint(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("Faint")
-    lbl.setWordWrap(True)
-    return lbl
-
-
-class Badge(QLabel):
-    def __init__(self, text: str = "", accent: bool = True) -> None:
-        super().__init__(text)
-        self.setObjectName("Badge" if accent else "BadgeMuted")
-        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        self.setAlignment(Qt.AlignCenter)
-
-    def set_accent(self, accent: bool) -> None:
-        self.setObjectName("Badge" if accent else "BadgeMuted")
-        self.style().unpolish(self)
-        self.style().polish(self)
-
-
-# ---------------------------------------------------------------------------
-# Cards
-# ---------------------------------------------------------------------------
-class Card(QFrame):
-    """A soft panel. ``tone`` is ``card``, ``alt`` or ``hero``."""
-
-    def __init__(self, tone: str = "card", parent: Optional[QWidget] = None) -> None:
+    def __init__(self, catalog: list[M.Model], recs: dict[str, M.Recommendation], hw,
+                 sherpa_ok: bool, whisper_ok: bool, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName({"card": "Card", "alt": "CardAlt", "hero": "Hero"}.get(tone, "Card"))
-        self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(18, 16, 18, 16)
-        self.body.setSpacing(10)
+        self.setMinimumWidth(380)
+        model = QStandardItemModel(self)
+        rec_ids = {r.model_id: r for r in recs.values()}
+        slots = {"fast": "schnell", "accurate": "genau"}
+        for tier, title in (("small", "Kleine Hardware (ohne GPU)"), ("large", "Gute Hardware (GPU / viel RAM)")):
+            header = QStandardItem(f"── {title} ──")
+            header.setFlags(Qt.ItemFlag.NoItemFlags)
+            model.appendRow(header)
+            for m in [m for m in catalog if m.tier == tier]:
+                tags = []
+                if m.id in rec_ids:
+                    which = " & ".join(slots[r.slot] for r in recs.values() if r.model_id == m.id)
+                    tags.append(f"★ Empfohlen ({which})")
+                tags.append(f"{m.size_mb} MB")
+                tags.append("●" * m.speed + "○" * (5 - m.speed) + " Tempo")
+                tags.append("●" * m.accuracy + "○" * (5 - m.accuracy) + " Genauigkeit")
+                if M.is_downloaded(m.id):
+                    tags.append("geladen")
+                item = QStandardItem(f"{m.name}   ·   " + "   ·   ".join(tags))
+                item.setData(m.id, Qt.ItemDataRole.UserRole)
+                reason = M.runnable_reason(m, hw, sherpa_ok, whisper_ok)
+                tip = m.note + (f"\n{rec_ids[m.id].reason}" if m.id in rec_ids else "")
+                if reason:
+                    item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    tip += f"\nNicht verfügbar: {reason}"
+                item.setToolTip(tip)
+                model.appendRow(item)
+        self.setModel(model)
 
-    def add_title(self, text: str, hint: str = "") -> QLabel:
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        lbl = section(text)
-        head.addWidget(lbl)
-        head.addStretch(1)
-        self.body.addLayout(head)
-        if hint:
-            self.body.addWidget(muted(hint))
-        return lbl
+    def set_model_id(self, model_id: str) -> None:
+        for i in range(self.count()):
+            if self.itemData(i, Qt.ItemDataRole.UserRole) == model_id:
+                self.setCurrentIndex(i)
+                return
 
-    def add_row(self, left: QWidget, right: QWidget, spacing: int = 12) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(spacing)
-        row.addWidget(left, 1)
-        row.addWidget(right)
-        self.body.addLayout(row)
-        return row
-
-
-class Separator(QFrame):
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setFixedHeight(1)
-        p = theme.active()
-        self.setStyleSheet(f"background: {p.border}; border: none;")
-
-
-class Hero(Card):
-    """Layered panel with a soft accent glow, used for the main status block."""
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__("hero", parent)
-        self.body.setContentsMargins(24, 22, 24, 22)
-        self.body.setSpacing(12)
-        self.setMinimumHeight(120)
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = theme.active()
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, theme.RADIUS_CARD, theme.RADIUS_CARD)
-        base = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        base.setColorAt(0.0, QColor(p.card))
-        base.setColorAt(1.0, QColor(p.card_alt))
-        painter.fillPath(path, base)
-
-        glow = QLinearGradient(rect.topLeft(), rect.topRight())
-        accent = QColor(p.accent)
-        accent.setAlphaF(0.16 if p.dark else 0.09)
-        glow.setColorAt(0.0, accent)
-        glow.setColorAt(0.6, QColor(0, 0, 0, 0))
-        painter.fillPath(path, glow)
-
-        painter.setPen(QPen(QColor(p.border_strong), 1))
-        painter.drawPath(path)
-        painter.end()
+    def model_id(self) -> str:
+        return self.currentData(Qt.ItemDataRole.UserRole) or ""
 
 
-class Metric(QWidget):
-    def __init__(self, value: str, label: str, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
-        self.value_label = QLabel(value)
-        self.value_label.setObjectName("Metric")
-        lay.addWidget(self.value_label)
-        lay.addWidget(faint(label))
-
-    def set_value(self, text: str) -> None:
-        self.value_label.setText(text)
-
-
-# ---------------------------------------------------------------------------
-# Toggle switch
-# ---------------------------------------------------------------------------
-class ToggleSwitch(QAbstractButton):
-    """iOS-style switch. Animates the knob instead of snapping."""
-
-    def __init__(self, checked: bool = False, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setCheckable(True)
-        self.setChecked(checked)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(44, 26)
-        self._offset = 1.0 if checked else 0.0
-        self._anim = QPropertyAnimation(self, b"offset", self)
-        self._anim.setDuration(_duration(170))
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.toggled.connect(self._animate)
-
-    def _animate(self, on: bool) -> None:
-        self._anim.stop()
-        self._anim.setStartValue(self._offset)
-        self._anim.setEndValue(1.0 if on else 0.0)
-        self._anim.start()
-
-    def get_offset(self) -> float:
-        return self._offset
-
-    def set_offset(self, value: float) -> None:
-        self._offset = float(value)
-        self.update()
-
-    offset = Property(float, get_offset, set_offset)
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(44, 26)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = theme.active()
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        track = QRectF(1, 1, w - 2, h - 2)
-        radius = track.height() / 2
-
-        off = QColor(p.border_strong)
-        on = QColor(p.accent)
-        t = self._offset
-        color = QColor(
-            int(off.red() + (on.red() - off.red()) * t),
-            int(off.green() + (on.green() - off.green()) * t),
-            int(off.blue() + (on.blue() - off.blue()) * t),
-        )
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(color)
-        painter.drawRoundedRect(track, radius, radius)
-
-        knob_d = h - 6
-        x = 3 + t * (w - knob_d - 6)
-        knob = QRectF(x, 3, knob_d, knob_d)
-        painter.setBrush(QColor(255, 255, 255))
-        painter.drawEllipse(knob)
-        painter.end()
-
-
-# ---------------------------------------------------------------------------
-# Segmented control
-# ---------------------------------------------------------------------------
-class Segmented(QWidget):
-    """Rounded group of exclusive options with a sliding highlight."""
-
+class HotkeyEdit(QLineEdit):
+    """Press the desired combination; Backspace clears."""
     changed = Signal(str)
 
-    def __init__(self, options: Iterable[tuple[str, str]], current: str = "",
-                 parent: Optional[QWidget] = None) -> None:
+    def __init__(self, value: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("Segmented")
-        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        self.setFixedHeight(34)
-        self._items: list[tuple[str, QPushButton]] = []
-        self._index = 0
+        self.setReadOnly(True)
+        self.setPlaceholderText("Hier klicken und Tasten drücken …")
+        self.value = value
+        self.setText(keys.display(value))
+
+    def keyPressEvent(self, e: QKeyEvent) -> None:  # noqa: N802
+        k = e.key()
+        if k in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self.value = ""
+            self.setText("")
+            return
+        mods = []
+        m = e.modifiers()
+        if m & Qt.KeyboardModifier.ControlModifier:
+            mods.append("ctrl")
+        if m & Qt.KeyboardModifier.AltModifier:
+            mods.append("alt")
+        if m & Qt.KeyboardModifier.ShiftModifier:
+            mods.append("shift")
+        if m & Qt.KeyboardModifier.MetaModifier:
+            mods.append("meta")
+        if k in (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr):
+            # Lone modifier: only the right-hand side is allowed (native scan codes X11/evdev/Windows).
+            sides: dict[int, str] = {105: "ctrl_r", 97: "ctrl_r", 285: "ctrl_r", 108: "alt_r", 312: "alt_r"}
+            side = sides.get(int(e.nativeScanCode()))
+            if side:
+                self._set(side)
+            return
+        named = {Qt.Key.Key_Space: "space", Qt.Key.Key_Return: "enter", Qt.Key.Key_Enter: "enter",
+                 Qt.Key.Key_Escape: "escape", Qt.Key.Key_Tab: "tab", Qt.Key.Key_Pause: "pause",
+                 Qt.Key.Key_ScrollLock: "scroll_lock", Qt.Key.Key_Insert: "insert"}
+        name = next((v for key, v in named.items() if key == k), None)
+        if name is None and Qt.Key.Key_F1 <= k <= Qt.Key.Key_F24:
+            name = f"f{k - Qt.Key.Key_F1 + 1}"
+        if name is None:
+            text = e.text().lower()
+            name = text if text and text.isprintable() and len(text) == 1 else ""
+            if not name and Qt.Key.Key_A <= k <= Qt.Key.Key_Z:
+                name = chr(k).lower()
+            if not name and Qt.Key.Key_0 <= k <= Qt.Key.Key_9:
+                name = chr(k)
+        if not name:
+            return
+        if not mods and len(name) == 1:
+            self.setToolTip("Einzelne Buchstaben würden beim Tippen auslösen. Bitte mit Strg/Alt/Meta kombinieren.")
+            return
+        self._set("+".join(mods + [name]))
+
+    def _set(self, value: str) -> None:
+        self.value = value
+        self.setText(keys.display(value))
+        hint = keys.collision(value)
+        self.setToolTip(f"Achtung: kollidiert mit „{hint}“" if hint else "")
+        self.changed.emit(value)
+
+
+class _DlSignals(QObject):
+    progress = Signal(int, int, str)
+    finished = Signal(bool, str)
+
+
+class DownloadButton(QWidget):
+    """Download/delete a model with a progress bar. ``get_id`` returns the model to act on."""
+    done = Signal()
+
+    def __init__(self, get_id: Callable[[], str], parent: QWidget | None = None,
+                 extra: Callable[[Callable], None] | None = None) -> None:
+        super().__init__(parent)
+        self.get_id = get_id
+        self.extra = extra
+        self.btn = QPushButton("Herunterladen")
+        self.delete = QPushButton("Löschen")
+        self.bar = QProgressBar()
+        self.bar.setVisible(False)
+        self.label = QLabel("")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(3, 3, 3, 3)
-        lay.setSpacing(2)
-        for value, label in options:
-            btn = QPushButton(label, self)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, v=value: self.set_value(v, emit=True))
-            btn.setStyleSheet(
-                "QPushButton { background: transparent; border: none; padding: 5px 14px;"
-                " font-weight: 600; }")
-            lay.addWidget(btn)
-            self._items.append((value, btn))
-        self._slide = 0.0
-        self._anim = QPropertyAnimation(self, b"slide", self)
-        self._anim.setDuration(_duration(200))
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.set_value(current or (self._items[0][0] if self._items else ""), emit=False)
-
-    def value(self) -> str:
-        return self._items[self._index][0] if self._items else ""
-
-    def set_value(self, value: str, emit: bool = False) -> None:
-        for i, (val, btn) in enumerate(self._items):
-            if val == value:
-                self._index = i
-                btn.setChecked(True)
-            else:
-                btn.setChecked(False)
-        self._anim.stop()
-        self._anim.setStartValue(self._slide)
-        self._anim.setEndValue(float(self._index))
-        self._anim.start()
-        if emit:
-            self.changed.emit(value)
-        self.update()
-
-    def get_slide(self) -> float:
-        return self._slide
-
-    def set_slide(self, value: float) -> None:
-        self._slide = float(value)
-        self.update()
-
-    slide = Property(float, get_slide, set_slide)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        if not self._items:
-            return
-        p = theme.active()
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
-        radius = rect.height() / 2
-        painter.setPen(QPen(QColor(p.border), 1))
-        painter.setBrush(QColor(p.field))
-        painter.drawRoundedRect(rect, radius, radius)
-
-        idx_lo = max(0, min(len(self._items) - 1, int(math.floor(self._slide))))
-        idx_hi = max(0, min(len(self._items) - 1, int(math.ceil(self._slide))))
-        frac = self._slide - idx_lo
-        g_lo = self._items[idx_lo][1].geometry()
-        g_hi = self._items[idx_hi][1].geometry()
-        x = g_lo.x() + (g_hi.x() - g_lo.x()) * frac
-        w = g_lo.width() + (g_hi.width() - g_lo.width()) * frac
-        pill = QRectF(x, 3, max(4.0, float(w)), self.height() - 6)
-        painter.setPen(QPen(QColor(p.border_strong), 1))
-        painter.setBrush(QColor(p.card))
-        painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
-        painter.end()
-
-
-# ---------------------------------------------------------------------------
-# Navigation
-# ---------------------------------------------------------------------------
-class NavList(QWidget):
-    """Vertical sidebar navigation with an accent bar for the active page."""
-
-    selected = Signal(int)
-
-    def __init__(self, labels: Iterable[tuple[str, str]], parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._buttons: list[QPushButton] = []
-        self._current = 0
-        lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
-        for glyph, label in labels:
-            btn = QPushButton(f"{glyph}   {label}" if glyph else label, self)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(
-                "QPushButton { text-align: left; padding: 9px 14px; border: none;"
-                " border-radius: 10px; background: transparent; color: palette(mid); }"
-                "QPushButton:hover { background: rgba(127,127,127,0.10); }"
-                "QPushButton:checked { background: rgba(127,127,127,0.14);"
-                " font-weight: 650; }")
-            btn.clicked.connect(lambda _=False, i=len(self._buttons): self.set_current(i))
-            lay.addWidget(btn)
-            self._buttons.append(btn)
-        lay.addStretch(1)
-        self.set_current(0)
+        lay.addWidget(self.btn)
+        lay.addWidget(self.delete)
+        lay.addWidget(self.bar, 1)
+        lay.addWidget(self.label)
+        self.sig = _DlSignals()
+        self.sig.progress.connect(self._on_progress)
+        self.sig.finished.connect(self._on_finished)
+        self.btn.clicked.connect(self._start)
+        self.delete.clicked.connect(self._delete)
+        self._cancel: threading.Event | None = None
+        self.refresh()
 
-    def set_current(self, index: int) -> None:
-        if not self._buttons:
+    def refresh(self) -> None:
+        mid = self.get_id()
+        have = bool(mid) and M.is_downloaded(mid)
+        busy = self._cancel is not None
+        self.btn.setText("Abbrechen" if busy else ("Vorhanden ✓" if have else "Herunterladen"))
+        self.btn.setEnabled(bool(mid) and (not have or busy))
+        self.delete.setEnabled(have and not busy)
+
+    def _start(self) -> None:
+        if self._cancel is not None:
+            self._cancel.set()
             return
-        index = max(0, min(index, len(self._buttons) - 1))
-        self._current = index
-        for i, btn in enumerate(self._buttons):
-            btn.setChecked(i == index)
-        self.selected.emit(index)
+        mid = self.get_id()
+        cancel = self._cancel = threading.Event()
+        self.bar.setVisible(True)
+        self.bar.setValue(0)
+        self.refresh()
 
+        def progress(d: int, t: int, n: str) -> None:
+            self.sig.progress.emit(d, t, n)
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
-def hbox(*widgets: QWidget, spacing: int = 10, stretch_last: bool = False) -> QHBoxLayout:
-    lay = QHBoxLayout()
-    lay.setSpacing(spacing)
-    for w in widgets:
-        lay.addWidget(w)
-    if stretch_last:
-        lay.addStretch(1)
-    return lay
+        def run() -> None:
+            try:
+                M.download_model(mid, progress, cancel)
+                if self.extra is not None:
+                    self.extra(progress)
+                self.sig.finished.emit(True, "")
+            except M.DownloadCancelled:
+                self.sig.finished.emit(False, "Abgebrochen")
+            except Exception as exc:  # noqa: BLE001
+                self.sig.finished.emit(False, str(exc)[:80])
+        threading.Thread(target=run, daemon=True).start()
 
+    def _on_progress(self, done: int, total: int, _name: str) -> None:
+        self.bar.setMaximum(1000)
+        self.bar.setValue(int(1000 * done / max(1, total)))
+        self.label.setText(f"{done / 1e6:.0f} / {total / 1e6:.0f} MB")
 
-def value_label(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    font = QFont(lbl.font())
-    font.setWeight(QFont.DemiBold)
-    lbl.setFont(font)
-    return lbl
+    def _on_finished(self, ok: bool, msg: str) -> None:
+        self._cancel = None
+        self.bar.setVisible(False)
+        self.label.setText("Fertig" if ok else msg)
+        self.refresh()
+        if ok:
+            self.done.emit()
+
+    def _delete(self) -> None:
+        mid = self.get_id()
+        if QMessageBox.question(self, "Modell löschen", f"{mid} wirklich löschen?") == QMessageBox.StandardButton.Yes:
+            M.delete_model(mid)
+            self.refresh()
+            self.done.emit()
