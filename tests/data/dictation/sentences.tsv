@@ -1,0 +1,53 @@
+# lang	text	names (comma-separated, must appear exactly)
+de	Hallo Manuel, wie geht es dir heute?	Manuel
+de	Ich treffe Anna am fünften Mai um zehn Uhr.	Anna
+de	Bitte schick die Datei an Christoph Wolf.	Christoph,Wolf
+de	Das Meeting mit Markus Brunner beginnt um halb drei.	Markus,Brunner
+de	Wir brauchen den Bericht bis Freitag.	
+de	Der Server in Ingolstadt ist seit gestern offline.	Ingolstadt
+de	Kannst du die VMware Horizon Umgebung neu starten?	VMware,Horizon
+de	Die Lieferung kostet zweiundzwanzig Euro und fünfzig Cent.	
+de	Ich habe fünf Prozent Rabatt bekommen.	
+de	Ruf mich bitte nach der Mittagspause an.	
+de	Morgen fahre ich mit dem Zug nach München.	München
+de	Die Präsentation liegt auf SharePoint im Projektordner.	SharePoint
+de	Simon und Florian kümmern sich um das Ticket.	Simon,Florian
+de	Das Thin Client Update läuft heute Nacht.	
+de	Bitte prüfe die Logdateien in Splunk.	Splunk
+de	Wir treffen uns am Dienstag im Raum zweihundertachtzehn.	
+de	Der Kunde hat sich über die lange Wartezeit beschwert.	
+de	Ich bin ab Montag wieder im Büro.	
+de	Mehmet Yılmaz übernimmt die Spätschicht.	Mehmet
+de	Fatima hat den Change in SC3 angelegt.	Fatima
+de	Die neue Version zwei Punkt eins ist fertig.	
+de	Ich glaube, dass wir das bis Ende der Woche schaffen.	
+de	Kannst du mir bitte kurz Bescheid geben?	
+de	Die Temperatur liegt bei minus drei Grad.	
+de	Das Budget für das nächste Jahr wurde genehmigt.	
+de	Katharina Schmidt ist heute im Homeoffice.	Katharina,Schmidt
+de	Der Loadbalancer verteilt die Last auf drei Knoten.	
+de	Bitte trag den Termin in den Kalender ein.	
+de	Wir sehen uns um Viertel nach acht am Haupteingang.	
+de	Hast du die E-Mail von Lukas gelesen?	Lukas
+en	Hello Manuel, can you send me the report?	Manuel
+en	The meeting with Sarah starts at three thirty.	Sarah
+en	Please restart the Horizon desktop pool tonight.	Horizon
+en	We need twenty five licenses for the new team.	
+en	I will be out of office until Monday.	
+en	The deployment failed because of a missing certificate.	
+en	Can you check the logs in Splunk for errors?	Splunk
+en	Our budget for next quarter is approved.	
+en	Michael and Julia will join the call later.	Michael,Julia
+en	The server in Ingolstadt is back online.	Ingolstadt
+en	Let us meet at the main entrance at nine.	
+en	The ticket was assigned to the operations team.	
+en	Thank you for your quick response.	
+en	Please update the documentation on Confluence.	Confluence
+en	The new laptop arrives on Wednesday.	
+de	Treffen am Montag, nein ich meine am Dienstag.	
+de	Ähm, ich glaube, das passt so.	
+de	Schick es an max at example punkt de.	
+de	Der springende Punkt ist, dass wir Zeit brauchen.	
+de	Bitte halt die Tür auf.	
+de	Wir treffen uns um zehn Punkt dreißig.	
+de	Das Komma ist ein Satzzeichen.	
