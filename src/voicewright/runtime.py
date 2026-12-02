@@ -1,8 +1,12 @@
-"""Local llama.cpp runtime: start, watch and stop a private server.
+"""Local llama.cpp server for AI cleanup.
 
-The server listens on 127.0.0.1 with a random free port, is started only when
-a local model is selected, and is terminated when the app quits. Nothing is
-downloaded or executed without an explicit click in the settings.
+* One server process per model, started at app start (``preload``) and kept
+  warm, so the first dictation does not wait for model loading.
+* Prefers a system ``llama-server`` (e.g. Fedora package, often with GPU
+  support), else the pinned CPU build downloaded by ``models.py``.
+* Binds to 127.0.0.1 on a random free port only.
+* GPU offload (``-ngl``) when enough VRAM is detected.
+* Log file is rotated (2 MB, 3 files) and its handle is closed on stop.
 """
 from __future__ import annotations
 
@@ -15,217 +19,165 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
-from voicewright.config import Config
-from voicewright.models import model_path, runtime_dir
+from voicewright.hardware import detect, llama_gpu_layers
+from voicewright.models import ALL_BY_ID, is_downloaded, llama_runtime_dir, model_path
 from voicewright.paths import logs_dir
 
 log = logging.getLogger(__name__)
 
-_BINARY_NAMES = ("llama-server", "llama-server.exe")
+LOG_MAX = 2 * 1024 * 1024
 
 
-def _spawn_options(windows: bool | None = None) -> dict:
-    """Popen options that keep the helper server invisible and detached.
-
-    On Windows the bundled ``llama-server.exe`` must never flash a console
-    window. On POSIX a new session keeps the server alive when the launcher
-    exits, and lets us terminate the whole process group.
-    """
-    if windows is None:
-        windows = sys.platform.startswith("win")
-    if windows:
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {"start_new_session": True}
-
-
-class RuntimeError_(Exception):
-    pass
+def find_llama_server(configured: str = "") -> Path | None:
+    if configured and Path(configured).is_file():
+        return Path(configured)
+    exe = "llama-server.exe" if sys.platform.startswith("win") else "llama-server"
+    system = shutil.which(exe)
+    if system:
+        return Path(system)
+    root = llama_runtime_dir()
+    if root.exists():
+        for p in root.rglob(exe):
+            if p.is_file():
+                if not sys.platform.startswith("win"):
+                    p.chmod(p.stat().st_mode | 0o111)
+                return p
+    return None
 
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+        return s.getsockname()[1]
 
 
-def find_server_binary(explicit: str = "") -> Optional[Path]:
-    """Locate llama-server: explicit path, bundled runtime, then system PATH."""
-    if explicit:
-        p = Path(explicit).expanduser()
-        if p.is_file():
-            return p
-    root = runtime_dir()
-    if root.is_dir():
-        for name in _BINARY_NAMES:
-            for candidate in root.rglob(name):
-                if candidate.is_file():
-                    return candidate
-    for name in _BINARY_NAMES:
-        found = shutil.which(name)
-        if found:
-            return Path(found)
-    return None
+def _rotate(path: Path, keep: int = 3) -> None:
+    if not path.exists() or path.stat().st_size < LOG_MAX:
+        return
+    for i in range(keep - 1, 0, -1):
+        older = path.with_suffix(f".log.{i}")
+        newer = path.with_suffix(f".log.{i - 1}") if i > 1 else path
+        if newer.exists():
+            newer.replace(older)
 
 
-class LocalRuntime:
-    def __init__(self, config: Config) -> None:
+class LlamaServer:
+    def __init__(self, config) -> None:
         self.config = config
-        self._proc: Optional[subprocess.Popen] = None
-        self._port: Optional[int] = None
-        self._model_id: Optional[str] = None
+        self._proc: subprocess.Popen | None = None
+        self._log_fh: Any = None
+        self._model_id = ""
+        self._port = 0
         self._lock = threading.Lock()
-        self.last_error = ""
+        self._ready = threading.Event()
+        self.error = ""
 
-    # ------------------------------------------------------------------
+    @property
+    def url(self) -> str:
+        return f"<scrubbed-url-domain>}"
+
     @property
     def running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def base_url(self) -> str:
-        if not self._port:
-            return ""
-        return f"http://127.0.0.1:{self._port}/v1"
+    def available(self) -> bool:
+        return find_llama_server(self.config.get("llama_server_path", "")) is not None
 
-    def status(self) -> str:
-        if self.running:
-            return f"running on port {self._port} ({self._model_id})"
-        if self.last_error:
-            return f"stopped: {self.last_error}"
-        return "stopped"
+    def preload(self) -> None:
+        threading.Thread(target=self.ensure_started, kwargs={"wait": 120}, daemon=True,
+                         name="llama-preload").start()
 
-    # ------------------------------------------------------------------
-    def _command(self, binary: Path, model_file: Path, port: int) -> list[str]:
-        threads = int(self.config.get("llm_threads", 0) or 0) or max(1, min(8, os.cpu_count() or 4))
-        ctx = int(self.config.get("llm_context", 2048) or 2048)
-        cmd = [
-            str(binary),
-            "-m", str(model_file),
-            "--host", "127.0.0.1",
-            "--port", str(port),
-            "-t", str(threads),
-            "-c", str(ctx),
-            "-ngl", "0",
-            "--no-webui",
-        ]
-        if sys.platform.startswith("linux"):
-            cmd += ["--no-mmap"] if self.config.get("llm_no_mmap", False) else []
-        return cmd
+    def ensure_started(self, wait: float = 60.0) -> bool:
+        model_id = self.config.get("cleanup_model")
+        with self._lock:
+            if self.running and self._model_id == model_id and self._ready.is_set():
+                return True
+            if not (self.running and self._model_id == model_id):
+                self._stop_locked()
+                if not self._start_locked(model_id):
+                    return False
+        return self._ready.wait(wait)
 
-    def _wait_ready(self, port: int, timeout: float = 90.0) -> bool:
-        deadline = time.time() + timeout
-        url = f"http://127.0.0.1:{port}/health"
-        while time.time() < deadline:
-            if self._proc is not None and self._proc.poll() is not None:
-                return False
+    def _start_locked(self, model_id: str) -> bool:
+        model = ALL_BY_ID.get(model_id)
+        if model is None or not is_downloaded(model_id):
+            self.error = f"Modell {model_id} fehlt"
+            return False
+        exe = find_llama_server(self.config.get("llama_server_path", ""))
+        if exe is None:
+            self.error = "llama-server nicht gefunden"
+            return False
+        gguf = model_path(model_id) / model.files[0].name
+        self._port = _free_port()
+        ngl = llama_gpu_layers(detect(), model.size_mb, self.config.get("gpu_layers", "auto"))
+        threads = max(2, min(8, (os.cpu_count() or 4) - 1))
+        args = [str(exe), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(self._port),
+                "-c", "4096", "-ngl", str(ngl), "-t", str(threads), "--parallel", "1"]
+        logfile = logs_dir() / "llama-server.log"
+        _rotate(logfile)
+        self._log_fh = open(logfile, "ab")  # noqa: SIM115 - closed in _close_log
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+        log.info("Starting llama-server (%s, ngl=%s)", model_id, ngl)
+        try:
+            self._proc = subprocess.Popen(args, stdout=self._log_fh, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, creationflags=flags)
+        except OSError as exc:
+            self.error = str(exc)
+            self._close_log()
+            return False
+        self._model_id = model_id
+        self._ready.clear()
+        threading.Thread(target=self._wait_health, args=(self._proc,), daemon=True).start()
+        return True
+
+    def _wait_health(self, proc: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
-                with urllib.request.urlopen(url, timeout=2) as r:
+                with urllib.request.urlopen(f"{self.url}/health", timeout=2) as r:
                     if r.status == 200:
-                        return True
-            except Exception:
+                        log.info("llama-server ready")
+                        self._warmup()
+                        self._ready.set()
+                        return
+            except Exception:  # noqa: BLE001
                 pass
             time.sleep(0.25)
-        return False
+        self.error = "llama-server startete nicht (siehe logs/llama-server.log)"
+        log.warning(self.error)
 
-    def ensure_running(self, model_id: str, binary: str = "") -> str:
-        """Start the server for ``model_id`` and return its base URL."""
-        with self._lock:
-            if self.running and self._model_id == model_id:
-                return self.base_url()
-            self.stop()
-
-            model = None
-            from voicewright.models import CLEANUP_BY_ID
-            model = CLEANUP_BY_ID.get(model_id)
-            if model is None:
-                raise RuntimeError_(f"Unknown local model: {model_id}")
-            model_file = model_path(model_id) / model.files[0].name
-            if not model_file.exists():
-                raise RuntimeError_(f"MODEL_MISSING:{model_id}")
-
-            exe = find_server_binary(binary)
-            if exe is None:
-                raise RuntimeError_("RUNTIME_MISSING")
-
-            port = _free_port()
-            cmd = self._command(exe, model_file, port)
-            log.info("Starting local model: %s", " ".join(cmd[:2] + cmd[-6:]))
-            logfile = logs_dir() / "llama-server.log"
-            try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdout=open(logfile, "ab"),
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    **_spawn_options(),
-                )
-            except OSError as exc:
-                raise RuntimeError_(f"Could not start llama-server: {exc}") from exc
-            self._port = port
-            self._model_id = model_id
-            if not self._wait_ready(port):
-                tail = self._log_tail(logfile)
-                self.stop()
-                raise RuntimeError_(f"Local model did not start. {tail}".strip())
-            log.info("Local model %s ready on port %s", model_id, port)
-            return self.base_url()
-
-    def _log_tail(self, path: Path, lines: int = 4) -> str:
+    def _warmup(self) -> None:
+        body = json.dumps({"messages": [{"role": "user", "content": "ok /no_think"}],
+                           "max_tokens": 1, "chat_template_kwargs": {"enable_thinking": False}}).encode()
+        req = urllib.request.Request(f"{self.url}/v1/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
         try:
-            data = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            return " | ".join(data[-lines:])
-        except OSError:
-            return ""
+            urllib.request.urlopen(req, timeout=60).read()
+        except Exception:  # noqa: BLE001
+            pass
 
     def stop(self) -> None:
         with self._lock:
-            proc, self._proc = self._proc, None
-            self._port = None
-            self._model_id = None
-            if proc is None:
-                return
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            self._stop_locked()
 
-    # ------------------------------------------------------------------
-    def complete(self, model: str, system: str, user: str, timeout: float = 60.0) -> str:
-        """Chat completion against the running server."""
-        if not self.running:
-            raise RuntimeError_("Local model is not running")
-        url = f"{self.base_url()}/chat/completions"
-        payload = {
-            "model": model,
-            "temperature": 0.1,
-            "top_p": 0.9,
-            "max_tokens": 512,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        }
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "Voicewright/2.0"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError_(f"HTTP {exc.code}") from None
-        except Exception as exc:
-            raise RuntimeError_("Local model request failed") from exc
-        try:
-            return data["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError) as exc:
-            raise RuntimeError_(f"Unexpected response: {str(data)[:160]}") from exc
+    def _stop_locked(self) -> None:
+        proc, self._proc = self._proc, None
+        self._ready.clear()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        self._close_log()
+
+    def _close_log(self) -> None:
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            finally:
+                self._log_fh = None
